@@ -43,7 +43,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
 
         public Int32 CurrentActiveSlot { get; set; } = 1;
         public Boolean IsSyncing { get; private set; }
-        public SlotOrderStrategy SlotOrder { get; private set; } = SlotOrderStrategy.Sticky;
+        public SlotOrderStrategy SlotOrder { get; private set; } = SlotOrderStrategy.Attention;
 
         public event Action OnSessionsChanged;
 
@@ -95,7 +95,18 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             {
                 lock (this._lock)
                 {
-                    return this._sessionsBySlot.Values.ToList();
+                    return this._sessionsBySlot.OrderBy(kvp => kvp.Key).Select(kvp => kvp.Value).ToList();
+                }
+            }
+        }
+
+        public IReadOnlyList<(Int32 Slot, AntigravitySession Session)> SlottedSessions
+        {
+            get
+            {
+                lock (this._lock)
+                {
+                    return this._sessionsBySlot.OrderBy(kvp => kvp.Key).Select(kvp => (kvp.Key, kvp.Value)).ToList();
                 }
             }
         }
@@ -119,7 +130,23 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             }
         }
 
-        public AntigravitySession GetActiveSession() => this.GetSessionForSlot(this.CurrentActiveSlot) ?? this.GetSessionForSlot(1);
+        public AntigravitySession GetActiveSession()
+        {
+            var current = this.GetSessionForSlot(this.CurrentActiveSlot);
+            var slot1 = this.GetSessionForSlot(1);
+
+            // In Attention mode (when no slot folder is held open), auto-follow Slot 1 (Waiting -> Thinking -> Most Recent)
+            // unless the currently selected slot itself is actively waiting or thinking.
+            if (this._heldKey == null && this.SlotOrder == SlotOrderStrategy.Attention && slot1 != null)
+            {
+                if (current == null || (!current.IsWaitingForUser && current.State != AgentSessionState.Thinking))
+                {
+                    return slot1;
+                }
+            }
+
+            return current ?? slot1;
+        }
 
         // ---------------------------------------------------------------- Slot order
 
@@ -306,6 +333,19 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         public void OpenSession(AntigravitySession session) =>
             ActivateApp(session?.Host ?? this.PreferredHost());
 
+        // Selects a slot so standalone keys follow it, brings Antigravity to the front, and refreshes tiles
+        public void SelectSlot(Int32 slot)
+        {
+            var session = this.GetSessionForSlot(slot);
+            if (session == null)
+            {
+                return;
+            }
+            this.CurrentActiveSlot = slot;
+            this.OpenSession(session);
+            this.OnSessionsChanged?.Invoke();
+        }
+
         // Brings the Antigravity product of the last opened slot to the front (app by default)
         public void FocusAntigravityWindow() => ActivateApp(this.PreferredHost());
 
@@ -451,15 +491,51 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                 trajectories[session] = t;
             }
 
-            // One tile per project: keep the most recent session of each project
-            var tracked = sessions
-                .OrderByDescending(s => s.LastUpdated)
-                .DistinctBy(s => s.SlotKey, StringComparer.OrdinalIgnoreCase)
-                .Where(s => nowUtc - s.LastUpdated < SessionWindow || s.State != AgentSessionState.Idle || trajectories.ContainsKey(s))
-                .Take(SlotAssignmentService.MaxSlots * 2) // only the most recent projects compete for the slots
+            // Deduplicate: standalone conversations each get their own slot (keyed by Id).
+            // Project conversations keep the most recent per project, PLUS any additional
+            // conversations in the same project that are actively Thinking or Waiting.
+            var orderedCandidates = sessions
+                .OrderByDescending(s => s.IsWaitingForUser || (trajectories.TryGetValue(s, out var tr) && tr.IsRunning) || s.State == AgentSessionState.Thinking)
+                .ThenByDescending(s => s.LastUpdated)
                 .ToList();
 
-            // Final status must be known BEFORE slots are assigned (Recency/Settled sort on it)
+            var tracked = new List<AntigravitySession>();
+            var seenProjects = new HashSet<String>(StringComparer.OrdinalIgnoreCase);
+            foreach (var s in orderedCandidates)
+            {
+                var isLiveActive = s.IsWaitingForUser || s.State == AgentSessionState.Thinking ||
+                                   (trajectories.TryGetValue(s, out var tr) && tr.IsRunning);
+                if (!isLiveActive && nowUtc - s.LastUpdated >= SessionWindow)
+                {
+                    continue;
+                }
+
+                if (s.IsStandaloneConversation)
+                {
+                    tracked.Add(s);
+                }
+                else if (seenProjects.Add(s.ProjectKey))
+                {
+                    tracked.Add(s);
+                }
+                else if (isLiveActive)
+                {
+                    // Parallel active agent in the same project: give it its own slot & show its conversation title
+                    s.CustomSlotKey = s.Id;
+                    if (!String.IsNullOrWhiteSpace(s.ConversationTitle))
+                    {
+                        s.DisplayName = FormatShortTitle(s.ConversationTitle);
+                    }
+                    tracked.Add(s);
+                }
+
+                if (tracked.Count >= SlotAssignmentService.MaxSlots * 2)
+                {
+                    break;
+                }
+            }
+
+            // Final status must be known BEFORE slots are assigned (Attention/Recency/Settled sort on it)
             foreach (var s in tracked)
             {
                 if (trajectories.TryGetValue(s, out var t))
@@ -476,6 +552,11 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                     s.State = AgentSessionState.Idle;
                 }
             }
+
+            // Drop sessions that turned out to be expired once live status was resolved
+            tracked = tracked
+                .Where(s => nowUtc - s.LastUpdated < SessionWindow || s.State == AgentSessionState.Thinking || s.IsWaitingForUser)
+                .ToList();
 
             this.UpdateStatusSince(tracked, nowUtc);
             this._slotAssignment.Sync(tracked, this.SlotOrder, this._heldKey);
@@ -581,7 +662,9 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             String dbTitle, String dbWorkspace, Boolean notFullyIdle, DateTime nowUtc)
         {
             // Project name: DB workspace, transcript workspace, DB title, first prompt, session id
-            var projectName = Path.GetFileName(CleanWorkspacePath(dbWorkspace));
+            var workspaceName = Path.GetFileName(CleanWorkspacePath(dbWorkspace));
+            var isStandalone = String.IsNullOrWhiteSpace(workspaceName) && String.IsNullOrWhiteSpace(info.ProjectName);
+            var projectName = workspaceName;
             if (String.IsNullOrWhiteSpace(projectName)) projectName = info.ProjectName;
             if (String.IsNullOrWhiteSpace(projectName)) projectName = dbTitle;
             if (String.IsNullOrWhiteSpace(projectName)) projectName = info.FirstPrompt;
@@ -612,6 +695,8 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             {
                 Id = id,
                 DisplayName = FormatShortTitle(projectName),
+                ConversationTitle = !String.IsNullOrWhiteSpace(dbTitle) ? dbTitle : info.FirstPrompt,
+                IsStandaloneConversation = isStandalone,
                 WorkspaceUri = dbWorkspace ?? "",
                 LastUpdated = lastActive,
                 State = state,
@@ -624,7 +709,9 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         // Session for a loaded conversation that has no transcript on disk (Antigravity IDE)
         private static AntigravitySession BuildLiveSession(LiveTrajectoryInfo t)
         {
-            var name = Path.GetFileName(CleanWorkspacePath(t.WorkspacePath));
+            var workspaceName = Path.GetFileName(CleanWorkspacePath(t.WorkspacePath));
+            var isStandalone = String.IsNullOrWhiteSpace(workspaceName);
+            var name = workspaceName;
             if (String.IsNullOrWhiteSpace(name)) name = t.Summary;
             if (String.IsNullOrWhiteSpace(name)) name = "New Chat";
 
@@ -632,6 +719,8 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             {
                 Id = t.CascadeId,
                 DisplayName = FormatShortTitle(name),
+                ConversationTitle = t.Summary ?? "",
+                IsStandaloneConversation = isStandalone,
                 Host = t.Host,
                 WorkspaceUri = t.WorkspacePath,
                 LastUpdated = DateTime.TryParse(t.LastModified, CultureInfo.InvariantCulture,

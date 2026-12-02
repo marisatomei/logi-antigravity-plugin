@@ -5,12 +5,12 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
     using System.Linq;
     using Loupedeck.AntigravityControllerPlugin.Models;
 
-    // Maps sessions to keypad slots. Mirrors the Claude Desktop plugin:
-    //  - Sticky:  a session keeps the slot it first appeared in; slots free up when a session disappears.
-    //  - Recency: re-sorted on every sync, most recently active first.
-    //  - Settled: re-sorted only when some session's status changes, most recent status change first.
-    // In Recency/Settled a session waiting for permission always comes first, and the session whose
-    // folder is currently open stays where it is so the keys don't move under your finger.
+    // Maps sessions to keypad slots:
+    //  - Attention: Waiting for user first, then actively Thinking, then most recently active.
+    //  - Recency:   Waiting first, then most recently active.
+    //  - Settled:   Waiting first, re-sorted only when some session's status changes.
+    //  - Sticky:    a session keeps the slot it first appeared in; slots free up when a session disappears.
+    // In dynamic modes, the session whose folder is currently open stays where it is so keys don't move under your finger.
     public class SlotAssignmentService
     {
         public const Int32 MaxSlots = 16;
@@ -40,6 +40,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         {
             var resort = strategy switch
             {
+                SlotOrderStrategy.Attention => true,
                 SlotOrderStrategy.Recency => true,
                 SlotOrderStrategy.Settled => this._forceResort || this.StatusesChanged(sessions),
                 _ => false
@@ -88,6 +89,10 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         private Dictionary<Int32, String> Resort(IReadOnlyList<AntigravitySession> sessions, SlotOrderStrategy strategy, String heldKey)
         {
             var ordered = sessions.OrderByDescending(s => s.IsWaitingForUser);
+            if (strategy == SlotOrderStrategy.Attention)
+            {
+                ordered = ordered.ThenByDescending(s => s.State == AgentSessionState.Thinking);
+            }
             ordered = strategy == SlotOrderStrategy.Settled
                 ? ordered.ThenByDescending(s => s.StatusSince)
                 : ordered.ThenByDescending(s => s.LastUpdated);

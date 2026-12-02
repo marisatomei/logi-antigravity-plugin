@@ -14,12 +14,13 @@ namespace Loupedeck.AntigravityControllerPlugin.Models
         Choose      // The agent asks the user a question with options (ask_question)
     }
 
-    // How sessions claim slots (same model as the Claude Desktop plugin)
+    // How sessions claim slots
     public enum SlotOrderStrategy
     {
-        Sticky,   // A session keeps the slot it first appeared in.
-        Recency,  // The session that did something most recently comes first.
-        Settled   // The session whose status changed most recently comes first.
+        Attention, // Waiting for user first, then actively Thinking, then most recently active.
+        Recency,   // Waiting first, then the session that did something most recently.
+        Settled,   // Waiting first, then the session whose status changed most recently.
+        Sticky     // A session keeps the slot it first appeared in.
     }
 
     // Antigravity quota groups: Gemini, third-party models (Claude, GPT-OSS) and Gemini 4 with its own limit
@@ -51,12 +52,15 @@ namespace Loupedeck.AntigravityControllerPlugin.Models
 
         public String Id { get; set; } = String.Empty;
         public String DisplayName { get; set; } = String.Empty;
+        public String ConversationTitle { get; set; } = String.Empty;
+        public Boolean IsStandaloneConversation { get; set; }
         public AntigravityHost Host { get; set; } = AntigravityHost.App;
         public AgentSessionState State { get; set; } = AgentSessionState.Idle;
         public DateTime LastUpdated { get; set; } = DateTime.MinValue;
         public DateTime StatusSince { get; set; } = DateTime.MinValue;
         public String LiveCascadeId { get; set; } = String.Empty;
         public String WorkspaceUri { get; set; } = String.Empty;
+        public String CustomSlotKey { get; set; } = String.Empty;
 
         public Int64 InputTokens { get; set; }
         public Int64 OutputTokens { get; set; }
@@ -82,8 +86,13 @@ namespace Loupedeck.AntigravityControllerPlugin.Models
             }
         }
 
-        // Slots are claimed per project (one tile per project and product)
-        public String SlotKey => this.Host == AntigravityHost.Ide ? this.DisplayName + " (IDE)" : this.DisplayName;
+        // Stable project key (used to group idle/complete conversations of the same project)
+        public String ProjectKey => this.Host == AntigravityHost.Ide ? this.DisplayName + " (IDE)" : this.DisplayName;
+
+        // Slots are claimed per project (or per conversation for standalone & parallel active conversations)
+        public String SlotKey => !String.IsNullOrWhiteSpace(this.CustomSlotKey)
+            ? this.CustomSlotKey
+            : this.IsStandaloneConversation ? this.Id : this.ProjectKey;
 
         // Cascade to talk to for Allow Once / Stop / Resume
         public String CascadeId => !String.IsNullOrWhiteSpace(this.LiveCascadeId) ? this.LiveCascadeId : this.Id;

@@ -400,6 +400,72 @@ namespace Loupedeck.AntigravityControllerPlugin.Helpers
             return bb.ToImage();
         }
 
+        // Live summary tile for the "All Sessions" dynamic folder: pulses amber when waiting, orange when working
+        public static BitmapImage RenderAllSessionsKey(IReadOnlyList<AntigravitySession> sessions, Double breath, PluginImageSize imageSize)
+        {
+            using var bb = new BitmapBuilder(imageSize);
+            var w = bb.Width;
+            var h = bb.Height;
+            var large = h >= 100;
+            var topMargin = large ? 14 : 10;
+
+            var total = sessions.Count;
+            var waiting = sessions.Count(s => s.IsWaitingForUser);
+            var chooseOnly = waiting > 0 && sessions.Where(s => s.IsWaitingForUser).All(s => s.State == AgentSessionState.Choose);
+            var thinking = sessions.Count(s => s.State == AgentSessionState.Thinking);
+            var complete = sessions.Count(s => s.State == AgentSessionState.Complete);
+
+            BitmapColor bg;
+            BitmapColor primaryText;
+            BitmapColor secondaryText;
+            if (waiting > 0)
+            {
+                bg = chooseOnly
+                    ? Blend(new BitmapColor(91, 33, 182), TileChooseColor, breath)
+                    : Blend(new BitmapColor(176, 132, 6), TilePermissionColor, breath);
+                primaryText = chooseOnly ? TextWhite : TextDark;
+                secondaryText = chooseOnly ? TextDim : TextDark;
+            }
+            else if (thinking > 0)
+            {
+                bg = Blend(PulseDim, PulseBright, breath);
+                primaryText = TextWhite;
+                secondaryText = TextWhite;
+            }
+            else
+            {
+                bg = TileBaseColor;
+                primaryText = TextWhite;
+                secondaryText = TextDim;
+            }
+
+            bb.Clear(bg);
+
+            var titleH = large ? 18 : 14;
+            var mainH = large ? 26 : 20;
+            var subH = large ? 20 : 16;
+            var gap = large ? 4 : 2;
+            var top = topMargin + CenterTop(h - topMargin, titleH + mainH + gap + subH);
+
+            var mainText = waiting > 0 ? $"{waiting} Waiting"
+                : thinking > 0 ? $"{thinking} Working"
+                : total > 0 ? $"{total} Sessions"
+                : "0 Sessions";
+
+            var subText = waiting > 0 ? (thinking > 0 ? $"{thinking} Working" : $"{total} Total")
+                : thinking > 0 ? $"{total} Total"
+                : complete > 0 ? $"{complete} Complete"
+                : "All Idle";
+
+            bb.DrawText("All Agents", 0, top, w, titleH, secondaryText, large ? 14 : 11);
+            bb.DrawText(mainText, 2, top + titleH, w - 4, mainH, primaryText, large ? 20 : 15);
+            bb.DrawText(subText, 2, top + titleH + mainH + gap, w - 4, subH,
+                waiting == 0 && thinking == 0 && complete > 0 ? AccentGreen : secondaryText,
+                large ? 15 : 12);
+
+            return bb.ToImage();
+        }
+
         public static BitmapImage RenderNewConversationKey(PluginImageSize imageSize)
         {
             using var bb = new BitmapBuilder(imageSize);

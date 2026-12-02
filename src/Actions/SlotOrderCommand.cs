@@ -19,6 +19,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Actions
 
         public static String Describe(SlotOrderStrategy strategy) => strategy switch
         {
+            SlotOrderStrategy.Attention => "Waiting and actively working agents come first, then most recent.",
             SlotOrderStrategy.Recency => "The session that did something most recently comes first.",
             SlotOrderStrategy.Settled => "The session whose status changed most recently comes first.",
             _ => "A session keeps the slot it first appeared in."
