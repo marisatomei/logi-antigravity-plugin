@@ -676,12 +676,15 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             var status = info.LatestStatus;
             var isDone = status.Equals("DONE", StringComparison.OrdinalIgnoreCase);
             var isError = status.Equals("ERROR", StringComparison.OrdinalIgnoreCase);
-            var asksChoice = !isDone && !isError && info.AsksQuestion;
-            var asksPermission = !asksChoice &&
+            // A transcript left at RUNNING/WAITING from an aborted or crashed session hours/days ago is stale;
+            // genuinely active or waiting sessions are updated by ApplyLiveStatus from the language server.
+            var recentDiskActivity = (nowUtc - lastActive) < TimeSpan.FromMinutes(2) || notFullyIdle;
+            var asksChoice = !isDone && !isError && recentDiskActivity && info.AsksQuestion;
+            var asksPermission = !asksChoice && recentDiskActivity &&
                                  (status.StartsWith("WAITING", StringComparison.OrdinalIgnoreCase) ||
                                   status.Equals("PENDING_APPROVAL", StringComparison.OrdinalIgnoreCase) ||
                                   (!isDone && !isError && info.AsksPermission));
-            var isRunning = status.Equals("RUNNING", StringComparison.OrdinalIgnoreCase) ||
+            var isRunning = (status.Equals("RUNNING", StringComparison.OrdinalIgnoreCase) && recentDiskActivity) ||
                             ((nowUtc - lastActive).TotalSeconds < 15.0 && notFullyIdle);
 
             var state = asksChoice ? AgentSessionState.Choose
