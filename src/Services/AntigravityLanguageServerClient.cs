@@ -19,6 +19,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
     {
         public Int32 Pid { get; init; }
         public Int32 Port { get; set; }
+        public Boolean UseHttps { get; init; } = true;
         public String Csrf { get; init; } = "";
         public AntigravityHost Host { get; init; }
 
@@ -635,7 +636,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         {
             try
             {
-                return this.Send(server.Port, server.Csrf, method, body);
+                return this.Send(server.Port, server.UseHttps, server.Csrf, method, body);
             }
             catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
             {
@@ -655,9 +656,10 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             }
         }
 
-        private JsonDocument Send(Int32 port, String csrf, String method, Object body)
+        private JsonDocument Send(Int32 port, Boolean useHttps, String csrf, String method, Object body)
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"https://127.0.0.1:{port}/{ServicePath}/{method}");
+            var scheme = useHttps ? "https" : "http";
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{scheme}://127.0.0.1:{port}/{ServicePath}/{method}");
             req.Headers.Add("x-codeium-csrf-token", csrf);
             var json = body is JsonNode node ? node.ToJsonString() : JsonSerializer.Serialize(body);
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
@@ -754,24 +756,27 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                 ? AntigravityHost.Ide
                 : AntigravityHost.App;
 
-            Int32? daemonPort = null;
-            if (String.IsNullOrEmpty(csrf) && (!TryReadDaemonInfo(line, host, pid, out csrf, out daemonPort) || String.IsNullOrEmpty(csrf)))
+            Int32? daemonHttpsPort = null;
+            Int32? daemonHttpPort = null;
+            if (String.IsNullOrEmpty(csrf) && (!TryReadDaemonInfo(line, host, pid, out csrf, out daemonHttpsPort, out daemonHttpPort) || String.IsNullOrEmpty(csrf)))
             {
                 return null;
             }
 
-            LanguageServerConnection TryConnect(Int32 port)
+            LanguageServerConnection TryConnect(Int32 port, Boolean useHttps)
             {
                 try
                 {
-                    using var probe = this.Send(port, csrf, "GetAllCascadeTrajectories", new { });
+                    using var probe = this.Send(port, useHttps, csrf, "GetAllCascadeTrajectories", new { });
                     if (probe != null)
                     {
-                        PluginLog.Info($"[LanguageServer] Connected to {host} (pid {pid}) on port {port}");
+                        var scheme = useHttps ? "https" : "http";
+                        PluginLog.Info($"[LanguageServer] Connected to {host} (pid {pid}) on {scheme}://127.0.0.1:{port}");
                         return new LanguageServerConnection
                         {
                             Pid = pid,
                             Port = port,
+                            UseHttps = useHttps,
                             Csrf = csrf,
                             Host = host,
                             ServesEditorWindow = line.Contains("--enable_lsp")
@@ -786,9 +791,18 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                 return null;
             }
 
-            if (daemonPort is > 0)
+            if (daemonHttpsPort is > 0)
             {
-                var connected = TryConnect(daemonPort.Value);
+                var connected = TryConnect(daemonHttpsPort.Value, useHttps: true);
+                if (connected != null)
+                {
+                    return connected;
+                }
+            }
+
+            if (daemonHttpPort is > 0)
+            {
+                var connected = TryConnect(daemonHttpPort.Value, useHttps: false);
                 if (connected != null)
                 {
                     return connected;
@@ -802,26 +816,35 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                     .ToList();
             foreach (var port in ports)
             {
-                if (daemonPort.HasValue && port == daemonPort.Value)
+                if (!(daemonHttpsPort.HasValue && port == daemonHttpsPort.Value))
                 {
-                    continue;
+                    var connected = TryConnect(port, useHttps: true);
+                    if (connected != null)
+                    {
+                        return connected;
+                    }
                 }
 
-                var connected = TryConnect(port);
-                if (connected != null)
+                if (!(daemonHttpPort.HasValue && port == daemonHttpPort.Value))
                 {
-                    return connected;
+                    var connected = TryConnect(port, useHttps: false);
+                    if (connected != null)
+                    {
+                        return connected;
+                    }
                 }
             }
 
             return null;
         }
 
-        // Antigravity 2.35+ omits --csrf_token from CLI args and writes discovery metadata to ~/.gemini/<app_data_dir>/daemon/*.json
-        private static Boolean TryReadDaemonInfo(String commandLine, AntigravityHost host, Int32 pid, out String csrf, out Int32? httpsPort)
+        // Antigravity 2.35+ omits --csrf_token from CLI args and writes discovery metadata to ~/.gemini/<app_data_dir>/daemon/*.json.
+        // Antigravity 2.42+ may set httpsPort: 0 and serve Connect-RPC on httpPort instead.
+        private static Boolean TryReadDaemonInfo(String commandLine, AntigravityHost host, Int32 pid, out String csrf, out Int32? httpsPort, out Int32? httpPort)
         {
             csrf = "";
             httpsPort = null;
+            httpPort = null;
 
             var match = Regex.Match(commandLine, @"--app_data_dir[\s=]+(?<dir>""[^""]+""|[^\s]+)", RegexOptions.IgnoreCase);
             var appDataDir = match.Success
@@ -856,9 +879,11 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                         continue;
                     }
 
-                    var port = (Int32)ReadInt64(root, "httpsPort", 0);
+                    var https = (Int32)ReadInt64(root, "httpsPort", 0);
+                    var http = (Int32)ReadInt64(root, "httpPort", 0);
                     csrf = token;
-                    httpsPort = port > 0 ? port : null;
+                    httpsPort = https > 0 ? https : null;
+                    httpPort = http > 0 ? http : null;
                     return true;
                 }
                 catch
